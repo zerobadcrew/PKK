@@ -1,0 +1,6 @@
+{
+  "name": "Sistem Penilaian Prestasi PKK",
+  "description": "Borang digital Skema Pemarkahan Penilaian Prestasi (PKK) Program Sijil dengan pengiraan pemberat automatik, cetakan format asal Lampiran 1, eksport PDF, papan pemuka interaktif, dan pangkalan data Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

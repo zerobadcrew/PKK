@@ -1,0 +1,11 @@
+{
+  "appId": "my.edu.pkk.amali",
+  "appName": "PKK Amali",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
