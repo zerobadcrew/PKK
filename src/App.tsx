@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   Printer,
@@ -51,6 +51,7 @@ import {
 import {
   appendAssessment,
   appendStudents,
+  CloudAppConfig,
   createDatabaseSpreadsheet,
   deleteAssessmentRow,
   deleteDriveFile,
@@ -63,7 +64,9 @@ import {
   listDriveFolders,
   listPdfFilesInFolder,
   listStudents,
+  loadCloudAppConfig,
   resolveTargetPdfDriveFolder,
+  saveCloudAppConfig,
   SpreadsheetMetadata,
   updateAssessmentRow,
   UploadedDriveFileInfo,
@@ -116,6 +119,7 @@ const STORAGE_ACTIVE_MODULE_KEY = 'pkk_active_module_id';
 const STORAGE_LOCAL_STUDENTS_KEY = 'pkk_local_students';
 const STORAGE_LOCAL_RECORDS_KEY = 'pkk_local_records';
 const STORAGE_LANGUAGE_KEY = 'pkk_language';
+const STORAGE_CONFIG_UPDATED_AT_KEY = 'pkk_config_updated_at';
 
 function loadFromStorage<T>(key: string, fallback: T): T {
   try {
@@ -160,8 +164,7 @@ function normalizeUniqueStringList(list: unknown, requiredItem: string): string[
   return result;
 }
 
-function loadNormalizedInstructor(): InstructorSettings {
-  const saved = loadFromStorage<Partial<InstructorSettings>>(STORAGE_INSTRUCTOR_KEY, {});
+function normalizeInstructorPayload(saved: Partial<InstructorSettings>): InstructorSettings {
   const program = (saved.program || '').trim() || DEFAULT_INSTRUCTOR_SETTINGS.program;
   const batchName = (saved.batchName || '').trim() || DEFAULT_INSTRUCTOR_SETTINGS.batchName;
   const tarikhPenilaian =
@@ -200,6 +203,11 @@ function loadNormalizedInstructor(): InstructorSettings {
   };
 }
 
+function loadNormalizedInstructor(): InstructorSettings {
+  const saved = loadFromStorage<Partial<InstructorSettings>>(STORAGE_INSTRUCTOR_KEY, {});
+  return normalizeInstructorPayload(saved);
+}
+
 function getConfiguredDriveFolderArgs(inst: InstructorSettings) {
   const progCfg = (inst.programConfigs || []).find(
     (p) => p.name.trim().toUpperCase() === inst.program.trim().toUpperCase()
@@ -215,9 +223,8 @@ function getConfiguredDriveFolderArgs(inst: InstructorSettings) {
   };
 }
 
-function loadNormalizedModules(): AssessmentModule[] {
-  const saved = loadFromStorage<AssessmentModule[]>(STORAGE_MODULES_KEY, DEFAULT_MODULES);
-  const list = Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_MODULES;
+function normalizeModulesPayload(saved: unknown): AssessmentModule[] {
+  const list = Array.isArray(saved) && saved.length > 0 ? (saved as AssessmentModule[]) : DEFAULT_MODULES;
   return list.map((m) => {
     const hasOldTitle = /PENILAIAN\s+PRESTASI/i.test(m.name || '');
     const nextName = hasOldTitle
@@ -234,6 +241,114 @@ function loadNormalizedModules(): AssessmentModule[] {
       semester: normalizeSemester(m.semester),
     };
   });
+}
+
+function loadNormalizedModules(): AssessmentModule[] {
+  const saved = loadFromStorage<AssessmentModule[]>(STORAGE_MODULES_KEY, DEFAULT_MODULES);
+  return normalizeModulesPayload(saved);
+}
+
+function mergeCloudAndLocalConfig(
+  cloud: CloudAppConfig,
+  local: {
+    instructor: InstructorSettings;
+    modules: AssessmentModule[];
+    activeModuleId: string;
+    language: LanguageCode;
+    localUpdatedAt: string | null;
+  }
+): {
+  instructor: InstructorSettings;
+  modules: AssessmentModule[];
+  activeModuleId: string;
+  language: LanguageCode;
+  updatedAt: string;
+  needsPushBack: boolean;
+} {
+  const cloudInstructor = normalizeInstructorPayload(cloud.instructor);
+  const cloudModules = normalizeModulesPayload(cloud.modules);
+  const cloudActiveId =
+    cloudModules.find((m) => m.id === cloud.activeModuleId)?.id || cloudModules[0].id;
+  const cloudTime = Date.parse(cloud.updatedAt || '') || 0;
+  const localTime = local.localUpdatedAt ? Date.parse(local.localUpdatedAt) || 0 : 0;
+
+  // Fresh device / cleared cache or cloud is equally fresh / newer -> restore cloud 100%
+  if (!local.localUpdatedAt || cloudTime >= localTime) {
+    return {
+      instructor: cloudInstructor,
+      modules: cloudModules,
+      activeModuleId: cloudActiveId,
+      language: cloud.language === 'en' ? 'en' : local.language,
+      updatedAt: cloud.updatedAt || new Date().toISOString(),
+      needsPushBack: false,
+    };
+  }
+
+  // Local device has newer offline edits -> merge non-destructively and push merged config to cloud
+  const localModules = normalizeModulesPayload(local.modules);
+  const mergedModules = [...localModules];
+  const localModIds = new Set(localModules.map((m) => m.id));
+  cloudModules.forEach((cm) => {
+    if (!localModIds.has(cm.id)) {
+      mergedModules.push(cm);
+    }
+  });
+
+  const mergedProgramsList = normalizeUniqueStringList(
+    [...(local.instructor.programsList || []), ...(cloudInstructor.programsList || [])],
+    local.instructor.program || cloudInstructor.program
+  );
+  const mergedBatchesList = normalizeUniqueStringList(
+    [...(local.instructor.batchesList || []), ...(cloudInstructor.batchesList || [])],
+    local.instructor.batchName || cloudInstructor.batchName
+  );
+  const mergedProgramConfigs: ProgramConfig[] = mergedProgramsList.map((name) => {
+    const key = name.trim().toUpperCase();
+    return (
+      (local.instructor.programConfigs || []).find((p) => p.name.trim().toUpperCase() === key) ||
+      (cloudInstructor.programConfigs || []).find((p) => p.name.trim().toUpperCase() === key) || {
+        name,
+        driveFolderName: 'My Drive',
+        driveFolderPath: 'My Drive',
+        folderPlacement: 'create_inside',
+      }
+    );
+  });
+  const mergedBatchConfigs: BatchConfig[] = mergedBatchesList.map((name) => {
+    const key = name.trim().toUpperCase();
+    return (
+      (local.instructor.batchConfigs || []).find((b) => b.name.trim().toUpperCase() === key) ||
+      (cloudInstructor.batchConfigs || []).find((b) => b.name.trim().toUpperCase() === key) || {
+        name,
+        programName: local.instructor.program || cloudInstructor.program,
+        folderPlacement: 'create_inside',
+      }
+    );
+  });
+
+  const mergedInstructor = normalizeInstructorPayload({
+    ...cloudInstructor,
+    ...local.instructor,
+    programsList: mergedProgramsList,
+    programConfigs: mergedProgramConfigs,
+    batchesList: mergedBatchesList,
+    batchConfigs: mergedBatchConfigs,
+    tandatangan: local.instructor.tandatangan || cloudInstructor.tandatangan,
+  });
+
+  const mergedActiveId =
+    mergedModules.find((m) => m.id === local.activeModuleId)?.id ||
+    mergedModules.find((m) => m.id === cloudActiveId)?.id ||
+    mergedModules[0].id;
+
+  return {
+    instructor: mergedInstructor,
+    modules: mergedModules,
+    activeModuleId: mergedActiveId,
+    language: local.language,
+    updatedAt: new Date().toISOString(),
+    needsPushBack: true,
+  };
 }
 
 function stripSectionScores(sections: CriteriaSection[]): CriteriaSection[] {
@@ -397,12 +512,107 @@ export default function App() {
   const [focusStudentListSignal, setFocusStudentListSignal] = useState(0);
   const [saveSuccessPopup, setSaveSuccessPopup] = useState<SaveSuccessPopupState | null>(null);
 
+  const cloudConfigFileIdRef = useRef<string | null>(null);
+  const cloudConfigHydratedRef = useRef<boolean>(false);
+  const suppressNextCloudPushRef = useRef<boolean>(false);
+  const isFirstConfigEffectRef = useRef<boolean>(true);
+  const pendingCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestConfigRef = useRef({
+    instructor,
+    modules,
+    activeModuleId,
+    language,
+  });
+  latestConfigRef.current = {
+    instructor,
+    modules,
+    activeModuleId,
+    language,
+  };
+
   const showToast = useCallback(
     (type: 'success' | 'error', message: string, linkUrl?: string, linkLabel?: string) => {
       setToast({ type, message, linkUrl, linkLabel });
     },
     []
   );
+
+  const flushCloudConfigSave = useCallback(async (tokenOverride?: string) => {
+    if (pendingCloudSaveTimerRef.current) {
+      clearTimeout(pendingCloudSaveTimerRef.current);
+      pendingCloudSaveTimerRef.current = null;
+    }
+    const token = tokenOverride || getAccessToken();
+    if (!token || !cloudConfigHydratedRef.current) return;
+
+    const nowIso = new Date().toISOString();
+    try {
+      localStorage.setItem(STORAGE_CONFIG_UPDATED_AT_KEY, nowIso);
+    } catch {
+      // Ignore storage error
+    }
+
+    const snap = latestConfigRef.current;
+    try {
+      const savedId = await saveCloudAppConfig(
+        token,
+        {
+          version: 1,
+          updatedAt: nowIso,
+          instructor: snap.instructor,
+          modules: snap.modules,
+          activeModuleId: snap.activeModuleId,
+          language: snap.language,
+        },
+        cloudConfigFileIdRef.current
+      );
+      cloudConfigFileIdRef.current = savedId;
+    } catch (err: any) {
+      if (err?.code === 401) {
+        clearAccessToken();
+        setAccessToken(null);
+      }
+      console.warn('Auto cloud config sync failed:', err?.message || err);
+    }
+  }, []);
+
+  // Automatically sync Semester 1-4 modules, programs, batches & instructor settings to Google Drive
+  useEffect(() => {
+    if (isFirstConfigEffectRef.current) {
+      isFirstConfigEffectRef.current = false;
+      return;
+    }
+    if (suppressNextCloudPushRef.current) {
+      suppressNextCloudPushRef.current = false;
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    try {
+      localStorage.setItem(STORAGE_CONFIG_UPDATED_AT_KEY, nowIso);
+    } catch {
+      // Ignore storage error
+    }
+
+    if (!accessToken || !cloudConfigHydratedRef.current) {
+      return;
+    }
+
+    if (pendingCloudSaveTimerRef.current) {
+      clearTimeout(pendingCloudSaveTimerRef.current);
+    }
+    pendingCloudSaveTimerRef.current = setTimeout(() => {
+      pendingCloudSaveTimerRef.current = null;
+      flushCloudConfigSave(accessToken);
+    }, 900);
+
+    return () => {
+      if (pendingCloudSaveTimerRef.current) {
+        clearTimeout(pendingCloudSaveTimerRef.current);
+        pendingCloudSaveTimerRef.current = null;
+      }
+    };
+  }, [instructor, modules, activeModuleId, language, accessToken, flushCloudConfigSave]);
 
   useEffect(() => {
     if (!toast) return;
@@ -599,14 +809,193 @@ export default function App() {
         localStorage.setItem(STORAGE_SHEET_ID_KEY, meta.spreadsheetId);
         setSheetMeta(meta);
 
-        const [loadedRecords, loadedStudents] = await Promise.all([
+        // 1. Load all Semester 1-4 records, students, and cloud config (modules/programs/batches/instructor)
+        const [initialRecords, initialStudents, loadedCloudCfg] = await Promise.all([
           listAssessments(token, meta),
           listStudents(token, meta),
+          loadCloudAppConfig(token).catch(() => null),
         ]);
-        setRecords(loadedRecords);
-        setStudents(loadedStudents);
 
-        await syncDriveFolderData(token);
+        let finalRecords = initialRecords;
+        let finalStudents = initialStudents;
+
+        // 2. Push any unsynced offline records/students (sheetRowNumber === 0) up to Google Sheets
+        const localOfflineRecords = loadFromStorage<SavedAssessmentSummary[]>(
+          STORAGE_LOCAL_RECORDS_KEY,
+          []
+        ).filter((r) => !r.sheetRowNumber && r.formState);
+        const existingCloudRecordIds = new Set(initialRecords.map((r) => r.id));
+        const recordsToPush = localOfflineRecords.filter(
+          (r) => !existingCloudRecordIds.has(r.id)
+        );
+
+        const localOfflineStudents = loadFromStorage<StudentRosterItem[]>(
+          STORAGE_LOCAL_STUDENTS_KEY,
+          []
+        ).filter((s) => !s.sheetRowNumber);
+        const studentKey = (s: { nama: string; noKp: string; batchName?: string }) =>
+          `${s.nama.trim().toUpperCase()}|${s.noKp.trim().toUpperCase()}|${(s.batchName || '').trim().toUpperCase()}`;
+        const existingCloudStudentKeys = new Set(initialStudents.map((s) => studentKey(s)));
+        const studentsToPush = localOfflineStudents.filter(
+          (s) => !existingCloudStudentKeys.has(studentKey(s))
+        );
+
+        let pushedOfflineData = false;
+        if (recordsToPush.length > 0) {
+          for (const rec of recordsToPush) {
+            if (rec.formState) {
+              await appendAssessment(token, meta, rec.formState).catch(() => {});
+            }
+          }
+          pushedOfflineData = true;
+        }
+        if (studentsToPush.length > 0) {
+          const fallbackBatch = latestConfigRef.current.instructor.batchName;
+          await appendStudents(
+            token,
+            meta,
+            studentsToPush.map((s) => ({
+              nama: s.nama,
+              noKp: s.noKp,
+              ndp: s.ndp,
+              batchName: s.batchName || fallbackBatch,
+            }))
+          ).catch(() => {});
+          pushedOfflineData = true;
+        }
+
+        if (pushedOfflineData) {
+          const [refreshedRecs, refreshedStuds] = await Promise.all([
+            listAssessments(token, meta),
+            listStudents(token, meta),
+          ]);
+          finalRecords = refreshedRecs;
+          finalStudents = refreshedStuds;
+        }
+
+        setRecords(finalRecords);
+        setStudents(finalStudents);
+        // Cache synced records & students locally (all have sheetRowNumber >= 2 so they won't re-upload)
+        saveToStorage(STORAGE_LOCAL_RECORDS_KEY, finalRecords);
+        saveToStorage(STORAGE_LOCAL_STUDENTS_KEY, finalStudents);
+
+        // 3. Hydrate or initialize cloud config (Semester 1-4 modules, programs, batches, instructor settings)
+        const currentSnap = latestConfigRef.current;
+        let effectiveInstructor = currentSnap.instructor;
+        let effectiveModules = currentSnap.modules;
+        let effectiveActiveId = currentSnap.activeModuleId;
+        let effectiveLang = currentSnap.language;
+
+        if (loadedCloudCfg) {
+          cloudConfigFileIdRef.current = loadedCloudCfg.fileId;
+          const localUpdatedAt = localStorage.getItem(STORAGE_CONFIG_UPDATED_AT_KEY);
+          const merged = mergeCloudAndLocalConfig(loadedCloudCfg.config, {
+            instructor: currentSnap.instructor,
+            modules: currentSnap.modules,
+            activeModuleId: currentSnap.activeModuleId,
+            language: currentSnap.language,
+            localUpdatedAt,
+          });
+
+          effectiveInstructor = merged.instructor;
+          effectiveModules = merged.modules;
+          effectiveActiveId = merged.activeModuleId;
+          effectiveLang = merged.language;
+
+          suppressNextCloudPushRef.current = true;
+          setInstructor(effectiveInstructor);
+          setModules(effectiveModules);
+          setActiveModuleId(effectiveActiveId);
+          setLanguage(effectiveLang);
+
+          const restoredActiveMod =
+            effectiveModules.find((m) => m.id === effectiveActiveId) || effectiveModules[0];
+          setSelectedSemesterTab(normalizeSemester(restoredActiveMod?.semester));
+
+          // Update form template & instructor fields if current form hasn't started grading a candidate yet
+          setForm((prevForm) => {
+            if (prevForm.candidate.namaCalon.trim() || prevForm.sheetRowNumber) {
+              return {
+                ...prevForm,
+                programName: effectiveInstructor.program,
+                batchName: effectiveInstructor.batchName,
+                passingThreshold: effectiveInstructor.passingThreshold,
+                evaluator: {
+                  ...prevForm.evaluator,
+                  namaPegawai: effectiveInstructor.namaPengajar || prevForm.evaluator.namaPegawai,
+                  tandatangan: effectiveInstructor.tandatangan || prevForm.evaluator.tandatangan,
+                },
+              };
+            }
+            return createNewAssessment(
+              effectiveInstructor.namaPengajar,
+              '',
+              '',
+              restoredActiveMod.sections,
+              {
+                id: restoredActiveMod.id,
+                groupName: restoredActiveMod.groupName,
+                code: restoredActiveMod.code,
+                name: restoredActiveMod.name,
+                semester: restoredActiveMod.semester,
+              },
+              effectiveInstructor.passingThreshold,
+              effectiveInstructor.tandatangan,
+              effectiveInstructor.batchName,
+              effectiveInstructor.program,
+              effectiveInstructor.tarikhPenilaian
+            );
+          });
+
+          saveToStorage(STORAGE_INSTRUCTOR_KEY, effectiveInstructor);
+          saveToStorage(STORAGE_MODULES_KEY, effectiveModules);
+          try {
+            localStorage.setItem(STORAGE_ACTIVE_MODULE_KEY, effectiveActiveId);
+            localStorage.setItem(STORAGE_LANGUAGE_KEY, effectiveLang);
+            localStorage.setItem(STORAGE_CONFIG_UPDATED_AT_KEY, merged.updatedAt);
+          } catch {
+            // Ignore storage error
+          }
+
+          if (merged.needsPushBack) {
+            const updatedFileId = await saveCloudAppConfig(
+              token,
+              {
+                version: 1,
+                updatedAt: merged.updatedAt,
+                instructor: effectiveInstructor,
+                modules: effectiveModules,
+                activeModuleId: effectiveActiveId,
+                language: effectiveLang,
+              },
+              loadedCloudCfg.fileId
+            ).catch(() => loadedCloudCfg.fileId);
+            cloudConfigFileIdRef.current = updatedFileId;
+          }
+        } else {
+          // First time syncing to Google Drive -> upload current Semester 1-4 modules & settings immediately
+          const nowIso = new Date().toISOString();
+          try {
+            localStorage.setItem(STORAGE_CONFIG_UPDATED_AT_KEY, nowIso);
+          } catch {
+            // Ignore storage error
+          }
+          const createdFileId = await saveCloudAppConfig(token, {
+            version: 1,
+            updatedAt: nowIso,
+            instructor: effectiveInstructor,
+            modules: effectiveModules,
+            activeModuleId: effectiveActiveId,
+            language: effectiveLang,
+          }).catch(() => null);
+          cloudConfigFileIdRef.current = createdFileId;
+        }
+
+        cloudConfigHydratedRef.current = true;
+
+        const effectiveActiveModule =
+          effectiveModules.find((m) => m.id === effectiveActiveId) || effectiveModules[0];
+        await syncDriveFolderData(token, effectiveInstructor, effectiveActiveModule);
       } catch (err: any) {
         if (err?.code === 401) {
           clearAccessToken();
@@ -641,8 +1030,8 @@ export default function App() {
       showToast(
         'success',
         language === 'en'
-          ? `Connected to Google (${authedUser.email || 'Google Account'}).`
-          : `Berjaya disambungkan ke Google (${authedUser.email || 'Akaun Google'}).`
+          ? `Connected to Google (${authedUser.email || 'Google Account'}). All Semester 1–4 modules, settings & records are synced.`
+          : `Berjaya disambungkan ke Google (${authedUser.email || 'Akaun Google'}). Semua modul Semester 1–4, tetapan & rekod telah disegerakkan.`
       );
     } catch (err: any) {
       showToast(
@@ -658,6 +1047,11 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    if (pendingCloudSaveTimerRef.current && accessToken && cloudConfigHydratedRef.current) {
+      await flushCloudConfigSave(accessToken);
+    }
+    cloudConfigHydratedRef.current = false;
+    cloudConfigFileIdRef.current = null;
     await logout();
     setUser(null);
     setAccessToken(null);

@@ -6,7 +6,9 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const basePath = process.env.VITE_BASE_PATH || '/';
   return {
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
@@ -20,13 +22,13 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: '/',
+          id: basePath,
           name: 'Sistem Penilaian Prestasi PKK — Lampiran 1',
           short_name: 'PKK Amali',
           description:
             'Borang digital Skema Pemarkahan Ujian Amali & Penilaian Kerja Kursus (PKK) Program Sijil dengan cetakan rasmi, eksport PDF, dan Google Drive/Sheets.',
-          start_url: '/',
-          scope: '/',
+          start_url: basePath,
+          scope: basePath,
           display: 'standalone',
           orientation: 'portrait-primary',
           theme_color: '#1d4ed8',
@@ -56,7 +58,7 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          navigateFallback: '/index.html',
+          navigateFallback: `${basePath}index.html`,
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {

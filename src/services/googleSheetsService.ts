@@ -3,6 +3,8 @@ import {
   AssessmentModule,
   DecisionStatus,
   FolderPlacementMode,
+  InstructorSettings,
+  LanguageCode,
   SavedAssessmentSummary,
   SemesterNumber,
   StudentRosterItem,
@@ -18,6 +20,7 @@ import {
 import { formatDateDDMMYYYY } from '../utils/dateFormat';
 
 const DB_FILENAME = 'PKK_Penilaian_Prestasi_DB';
+const CLOUD_CONFIG_FILENAME = 'PKK_Konfigurasi_Sistem.json';
 const SHEET_RECORDS = 'Penilaian_PKK';
 const SHEET_STUDENTS = 'Senarai_Pelajar';
 const PDF_DRIVE_FOLDER_NAME = 'PKK_PDF_Penilaian';
@@ -1413,3 +1416,165 @@ export async function exportSummaryToGoogleSheet(
     sheetCount: tabSpecs.length,
   };
 }
+
+export interface CloudAppConfig {
+  version: 1;
+  updatedAt: string;
+  instructor: InstructorSettings;
+  modules: AssessmentModule[];
+  activeModuleId: string;
+  language?: LanguageCode;
+}
+
+export async function findCloudConfigFile(accessToken: string): Promise<string | null> {
+  const q = encodeURIComponent(
+    `name = '${CLOUD_CONFIG_FILENAME}' and trashed = false`
+  );
+  const url = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc&pageSize=3`;
+  const data = await apiFetch(url, accessToken);
+  if (Array.isArray(data.files) && data.files.length > 0) {
+    return data.files[0].id as string;
+  }
+  return null;
+}
+
+export async function loadCloudAppConfig(
+  accessToken: string
+): Promise<{ fileId: string; config: CloudAppConfig } | null> {
+  const fileId = await findCloudConfigFile(accessToken);
+  if (!fileId) return null;
+
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  if (res.status === 401) {
+    const err = new Error(
+      'Sesi akses Google telah tamat tempoh. Sila sambung semula log masuk Google anda.'
+    );
+    (err as Error & { code?: number }).code = 401;
+    throw err;
+  }
+
+  if (res.status === 404) {
+    return null;
+  }
+
+  if (!res.ok) {
+    throw new Error(`Gagal memuat turun fail konfigurasi awan (${res.status}).`);
+  }
+
+  const parsed = (await res.json().catch(() => null)) as Partial<CloudAppConfig> | null;
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    !Array.isArray(parsed.modules) ||
+    !parsed.instructor
+  ) {
+    return null;
+  }
+
+  return {
+    fileId,
+    config: {
+      version: 1,
+      updatedAt: parsed.updatedAt || new Date(0).toISOString(),
+      instructor: parsed.instructor,
+      modules: parsed.modules,
+      activeModuleId: parsed.activeModuleId || parsed.modules[0]?.id || '',
+      language: parsed.language === 'en' ? 'en' : 'ms',
+    },
+  };
+}
+
+export async function saveCloudAppConfig(
+  accessToken: string,
+  config: CloudAppConfig,
+  existingFileId?: string | null
+): Promise<string> {
+  const payloadJson = JSON.stringify(config);
+  const targetFileId = existingFileId || (await findCloudConfigFile(accessToken));
+
+  if (targetFileId) {
+    const patchRes = await fetch(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+        targetFileId
+      )}?uploadType=media&fields=id`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: payloadJson,
+      }
+    );
+
+    if (patchRes.status === 401) {
+      const err = new Error(
+        'Sesi akses Google telah tamat tempoh. Sila sambung semula log masuk Google anda.'
+      );
+      (err as Error & { code?: number }).code = 401;
+      throw err;
+    }
+
+    if (patchRes.ok) {
+      const updated = await patchRes.json().catch(() => ({ id: targetFileId }));
+      return (updated.id as string) || targetFileId;
+    }
+    // If file is missing or cannot be patched, fall through to create a fresh config file
+  }
+
+  const boundary = `pkk_cfg_boundary_${Date.now()}`;
+  const metadata = {
+    name: CLOUD_CONFIG_FILENAME,
+    mimeType: 'application/json',
+  };
+
+  const multipartBody = [
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    JSON.stringify(metadata),
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    payloadJson,
+    `--${boundary}--`,
+  ].join('\r\n');
+
+  const createRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }
+  );
+
+  if (createRes.status === 401) {
+    const err = new Error(
+      'Sesi akses Google telah tamat tempoh. Sila sambung semula log masuk Google anda.'
+    );
+    (err as Error & { code?: number }).code = 401;
+    throw err;
+  }
+
+  const created = await createRes.json().catch(() => ({}));
+  if (!createRes.ok || !created.id) {
+    throw new Error(
+      created?.error?.message || `Gagal menyimpan konfigurasi awan (${createRes.status}).`
+    );
+  }
+
+  return created.id as string;
+}
+
