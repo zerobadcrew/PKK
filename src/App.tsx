@@ -75,6 +75,13 @@ import {
   uploadPdfToDrive,
 } from './services/googleSheetsService';
 import {
+  deleteSharedModule,
+  sanitizeModuleId,
+  seedMissingSharedModules,
+  subscribeToSharedModules,
+  upsertSharedModule,
+} from './services/sharedModulesService';
+import {
   buildAssessmentPDFBlob,
   buildSummaryListPDFBlob,
   exportAssessmentToPDF,
@@ -525,9 +532,14 @@ export default function App() {
 
   const cloudConfigFileIdRef = useRef<string | null>(null);
   const cloudConfigHydratedRef = useRef<boolean>(false);
+  const sharedModuleIdsRef = useRef<Set<string>>(new Set());
+  const sharedModulesRef = useRef<AssessmentModule[]>([]);
+  const sharedHydratedRef = useRef<boolean>(false);
+  const seededSharedOnSessionRef = useRef<boolean>(false);
   const suppressNextCloudPushRef = useRef<boolean>(false);
   const isFirstConfigEffectRef = useRef<boolean>(true);
   const pendingCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSharedSectionSyncRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestConfigRef = useRef({
     instructor,
     modules,
@@ -679,6 +691,158 @@ export default function App() {
     );
     return () => unsubscribe();
   }, []);
+
+  // Real-time Firestore sync for shared Semester 1–4 assessment module templates across all instructor accounts
+  useEffect(() => {
+    if (!user?.uid) {
+      sharedHydratedRef.current = false;
+      seededSharedOnSessionRef.current = false;
+      sharedModuleIdsRef.current = new Set();
+      sharedModulesRef.current = [];
+      return;
+    }
+
+    const defaultIds = new Set(DEFAULT_MODULES.map((m) => sanitizeModuleId(m.id)));
+    const unsubscribe = subscribeToSharedModules(
+      (sharedRecords) => {
+        const remoteModules = sharedRecords.map((r) => r.module);
+        sharedModulesRef.current = remoteModules;
+        const incomingIds = new Set(remoteModules.map((m) => sanitizeModuleId(m.id)));
+        const prevSharedIds = sharedModuleIdsRef.current;
+        const currentSnap = latestConfigRef.current;
+
+        if (!sharedHydratedRef.current) {
+          sharedHydratedRef.current = true;
+          sharedModuleIdsRef.current = new Set(incomingIds);
+
+          if (remoteModules.length === 0) {
+            // First-ever initialization: publish current modules (defaults + owner's custom modules) to shared Firestore library
+            if (!seededSharedOnSessionRef.current && user.emailVerified) {
+              seededSharedOnSessionRef.current = true;
+              const creatorLabel =
+                currentSnap.instructor.namaPengajar || user.displayName || 'Pengajar';
+              seedMissingSharedModules(
+                currentSnap.modules,
+                sharedModuleIdsRef.current,
+                creatorLabel
+              ).catch((err) => console.warn('Initial shared module seed failed:', err));
+            }
+            return;
+          }
+
+          // Firestore already has shared modules: publish any pre-existing local custom modules that aren't in Firestore yet
+          const unsyncedLocalCustom = currentSnap.modules.filter((m) => {
+            const safeId = sanitizeModuleId(m.id);
+            return !incomingIds.has(safeId) && !defaultIds.has(safeId);
+          });
+
+          if (unsyncedLocalCustom.length > 0 && !seededSharedOnSessionRef.current && user.emailVerified) {
+            seededSharedOnSessionRef.current = true;
+            const creatorLabel =
+              currentSnap.instructor.namaPengajar || user.displayName || 'Pengajar';
+            seedMissingSharedModules(
+              unsyncedLocalCustom,
+              sharedModuleIdsRef.current,
+              creatorLabel
+            ).catch((err) => console.warn('Custom shared module migration failed:', err));
+          }
+
+          const mergedList = [...remoteModules, ...unsyncedLocalCustom];
+          suppressNextCloudPushRef.current = true;
+          setModules(mergedList);
+          saveToStorage(STORAGE_MODULES_KEY, mergedList);
+
+          const activeStillExists = mergedList.some((m) => m.id === currentSnap.activeModuleId);
+          const nextActive = activeStillExists
+            ? mergedList.find((m) => m.id === currentSnap.activeModuleId)!
+            : mergedList[0];
+
+          if (nextActive) {
+            if (!activeStillExists) {
+              setActiveModuleId(nextActive.id);
+              try {
+                localStorage.setItem(STORAGE_ACTIVE_MODULE_KEY, nextActive.id);
+              } catch {
+                // Ignore storage error
+              }
+              setSelectedSemesterTab(normalizeSemester(nextActive.semester));
+            }
+            setForm((prevForm) => {
+              if (prevForm.candidate.namaCalon.trim() || prevForm.sheetRowNumber) {
+                return prevForm;
+              }
+              if (prevForm.moduleId !== nextActive.id) {
+                return createNewAssessment(
+                  currentSnap.instructor.namaPengajar,
+                  user.email || '',
+                  user.displayName || '',
+                  nextActive.sections,
+                  {
+                    id: nextActive.id,
+                    groupName: nextActive.groupName,
+                    code: nextActive.code,
+                    name: nextActive.name,
+                    semester: nextActive.semester,
+                  },
+                  currentSnap.instructor.passingThreshold,
+                  currentSnap.instructor.tandatangan,
+                  currentSnap.instructor.batchName,
+                  currentSnap.instructor.program,
+                  currentSnap.instructor.tarikhPenilaian
+                );
+              }
+              return prevForm;
+            });
+          }
+          return;
+        }
+
+        // Subsequent real-time snapshot updates from Firestore
+        const deletedIds = new Set<string>();
+        prevSharedIds.forEach((oldId) => {
+          if (!incomingIds.has(oldId)) {
+            deletedIds.add(oldId);
+          }
+        });
+        sharedModuleIdsRef.current = new Set(incomingIds);
+
+        const remoteById = new Map<string, AssessmentModule>();
+        remoteModules.forEach((m) => remoteById.set(sanitizeModuleId(m.id), m));
+
+        const keptLocalOnly = currentSnap.modules.filter((m) => {
+          const safeId = sanitizeModuleId(m.id);
+          return !remoteById.has(safeId) && !deletedIds.has(safeId) && !defaultIds.has(safeId);
+        });
+        const nextModules =
+          remoteModules.length > 0
+            ? [...remoteModules, ...keptLocalOnly]
+            : currentSnap.modules.filter((m) => !deletedIds.has(sanitizeModuleId(m.id)));
+
+        if (nextModules.length === 0) return;
+
+        suppressNextCloudPushRef.current = true;
+        setModules(nextModules);
+        saveToStorage(STORAGE_MODULES_KEY, nextModules);
+
+        const nextActive =
+          nextModules.find((m) => m.id === currentSnap.activeModuleId) || nextModules[0];
+        if (nextActive && nextActive.id !== currentSnap.activeModuleId) {
+          setActiveModuleId(nextActive.id);
+          try {
+            localStorage.setItem(STORAGE_ACTIVE_MODULE_KEY, nextActive.id);
+          } catch {
+            // Ignore storage error
+          }
+          setSelectedSemesterTab(normalizeSemester(nextActive.semester));
+        }
+      },
+      (err) => {
+        console.warn('Shared Firestore modules listener warning:', err.message);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user?.uid, user?.emailVerified, user?.email, user?.displayName]);
 
   // Cleanup print override after printing
   useEffect(() => {
@@ -958,8 +1122,23 @@ export default function App() {
           effectiveInstructor = googleProfileName
             ? { ...merged.instructor, namaPengajar: googleProfileName }
             : merged.instructor;
-          effectiveModules = merged.modules;
-          effectiveActiveId = merged.activeModuleId;
+
+          // Always preserve live shared Firestore modules so another account's older Drive backup never hides them
+          if (sharedModulesRef.current.length > 0) {
+            const defaultIds = new Set(DEFAULT_MODULES.map((m) => sanitizeModuleId(m.id)));
+            const driveOnlyCustom = merged.modules.filter((m) => {
+              const safeId = sanitizeModuleId(m.id);
+              return !sharedModuleIdsRef.current.has(safeId) && !defaultIds.has(safeId);
+            });
+            effectiveModules = [...sharedModulesRef.current, ...driveOnlyCustom];
+          } else {
+            effectiveModules = merged.modules;
+          }
+
+          effectiveActiveId =
+            effectiveModules.find((m) => m.id === merged.activeModuleId)?.id ||
+            effectiveModules[0]?.id ||
+            merged.activeModuleId;
           effectiveLang = merged.language;
 
           suppressNextCloudPushRef.current = true;
@@ -1037,6 +1216,22 @@ export default function App() {
               loadedCloudCfg.fileId
             ).catch(() => loadedCloudCfg.fileId);
             cloudConfigFileIdRef.current = updatedFileId;
+          }
+
+          // Also publish any custom modules restored from this account's Google Drive into shared Firestore library
+          if (sharedHydratedRef.current) {
+            const defaultIds = new Set(DEFAULT_MODULES.map((m) => sanitizeModuleId(m.id)));
+            const driveCustomMissing = effectiveModules.filter((m) => {
+              const safeId = sanitizeModuleId(m.id);
+              return !sharedModuleIdsRef.current.has(safeId) && !defaultIds.has(safeId);
+            });
+            if (driveCustomMissing.length > 0) {
+              seedMissingSharedModules(
+                driveCustomMissing,
+                sharedModuleIdsRef.current,
+                effectiveInstructor.namaPengajar || googleProfileName || 'Pengajar'
+              ).catch((err) => console.warn('Drive-to-Firestore shared module sync failed:', err));
+            }
           }
         } else if (!cloudLoadFailed) {
           // First time syncing to Google Drive -> apply Google Drive profile name & upload current Semester 1-4 modules & settings
@@ -1159,6 +1354,10 @@ export default function App() {
     }
     cloudConfigHydratedRef.current = false;
     cloudConfigFileIdRef.current = null;
+    sharedHydratedRef.current = false;
+    seededSharedOnSessionRef.current = false;
+    sharedModuleIdsRef.current = new Set();
+    sharedModulesRef.current = [];
     await logout();
     setUser(null);
     setAccessToken(null);
@@ -1643,11 +1842,17 @@ export default function App() {
       syncDriveFolderData(token, instructor, newMod);
     }
 
+    if (user?.emailVerified) {
+      upsertSharedModule(newMod, instructor.namaPengajar || user.displayName || '').catch((err) =>
+        console.warn('Shared Firestore save after add module failed:', err)
+      );
+    }
+
     showToast(
       'success',
       language === 'en'
-        ? `New module "${newMod.code}" added to Semester ${newMod.semester} and activated.`
-        : `Modul baharu "${newMod.code}" berjaya didaftarkan dalam Semester ${newMod.semester} dan dipilih.`
+        ? `New module "${newMod.code}" added to Semester ${newMod.semester} and shared across all accounts.`
+        : `Modul baharu "${newMod.code}" berjaya didaftarkan dalam Semester ${newMod.semester} dan disegerakkan untuk semua akaun.`
     );
   };
 
@@ -1688,12 +1893,17 @@ export default function App() {
         moduleSemester: semester,
       }));
     }
+    const updatedMod = updatedList.find((m) => m.id === moduleId);
     if (activeModuleId === moduleId) {
       const token = getAccessToken();
-      const updatedMod = updatedList.find((m) => m.id === moduleId);
       if (token && updatedMod && instructor.pdfFolderMode === 'auto') {
         syncDriveFolderData(token, instructor, updatedMod);
       }
+    }
+    if (user?.emailVerified && updatedMod) {
+      upsertSharedModule(updatedMod, instructor.namaPengajar || user.displayName || '').catch((err) =>
+        console.warn('Shared Firestore update module failed:', err)
+      );
     }
     showToast(
       'success',
@@ -1727,6 +1937,17 @@ export default function App() {
       (form.moduleGroupName || '').trim().toUpperCase() === oldNorm
     ) {
       setForm((prev) => ({ ...prev, moduleGroupName: cleanNew }));
+    }
+
+    if (user?.emailVerified) {
+      const renamedMods = updatedList.filter(
+        (m) => (m.semester || 1) === semester && (m.groupName || '').trim() === cleanNew
+      );
+      renamedMods.forEach((m) => {
+        upsertSharedModule(m, instructor.namaPengajar || user.displayName || '').catch((err) =>
+          console.warn('Shared Firestore group rename sync failed:', err)
+        );
+      });
     }
 
     showToast(
@@ -1767,6 +1988,15 @@ export default function App() {
           };
         }),
       }));
+    }
+
+    if (user?.emailVerified) {
+      const updatedMod = updatedList.find((m) => m.id === moduleId);
+      if (updatedMod) {
+        upsertSharedModule(updatedMod, instructor.namaPengajar || user.displayName || '').catch(
+          (err) => console.warn('Shared Firestore section update sync failed:', err)
+        );
+      }
     }
   };
 
@@ -1858,14 +2088,20 @@ export default function App() {
         }
       }
 
+      if (user?.emailVerified) {
+        upsertSharedModule(updatedModule, instructor.namaPengajar || user.displayName || '').catch(
+          (err) => console.warn('Shared Firestore sync after replace failed:', err)
+        );
+      }
+
       setShowAutoGenModal(false);
       setAutoGenPreset(null);
       setActiveTab('form');
       showToast(
         'success',
         language === 'en'
-          ? `Module "${updatedModule.code}" updated in Semester ${targetSemester} and synced${token ? ' to Google Drive' : ''}.`
-          : `Modul "${updatedModule.code}" berjaya dikemaskini dalam Semester ${targetSemester}${token ? ' & disegerakkan ke Google Drive' : ''}.`
+          ? `Module "${updatedModule.code}" updated in Semester ${targetSemester} and shared across all accounts.`
+          : `Modul "${updatedModule.code}" berjaya dikemaskini dalam Semester ${targetSemester} & disegerakkan untuk semua akaun.`
       );
       return;
     }
@@ -1937,14 +2173,20 @@ export default function App() {
       }
     }
 
+    if (user?.emailVerified) {
+      upsertSharedModule(cleanMod, instructor.namaPengajar || user.displayName || '').catch((err) =>
+        console.warn('Shared Firestore sync after auto-generate failed:', err)
+      );
+    }
+
     setShowAutoGenModal(false);
     setAutoGenPreset(null);
     setActiveTab('form');
     showToast(
       'success',
       language === 'en'
-        ? `Digital form "${cleanMod.code} — ${cleanMod.name}" generated in Semester ${targetSemester}!`
-        : `Borang digital "${cleanMod.code} — ${cleanMod.name}" berjaya dijana dalam Semester ${targetSemester}!`
+        ? `Digital form "${cleanMod.code} — ${cleanMod.name}" generated in Semester ${targetSemester} and shared across all accounts!`
+        : `Borang digital "${cleanMod.code} — ${cleanMod.name}" berjaya dijana dalam Semester ${targetSemester} & disegerakkan untuk semua akaun!`
     );
   };
 
@@ -1969,7 +2211,24 @@ export default function App() {
           : `Adakah anda pasti mahu memadam modul "${target.code} — ${target.name}" daripada senarai modul?`,
       confirmLabel: language === 'en' ? 'Delete Module' : 'Padam Modul',
       variant: 'danger',
-      action: () => {
+      action: async () => {
+        if (user?.emailVerified && sharedModuleIdsRef.current.has(sanitizeModuleId(moduleId))) {
+          try {
+            const delRes = await deleteSharedModule(moduleId);
+            if (delRes.permissionDenied) {
+              showToast(
+                'error',
+                language === 'en'
+                  ? 'Only the original creator or admin can delete this shared module.'
+                  : 'Hanya pencipta asal modul atau admin boleh memadam modul kongsi ini.'
+              );
+              return;
+            }
+          } catch (err) {
+            console.warn('Shared Firestore module delete failed:', err);
+          }
+        }
+
         const remaining = modules.filter((m) => m.id !== moduleId);
         setModules(remaining);
         saveToStorage(STORAGE_MODULES_KEY, remaining);
@@ -2052,6 +2311,22 @@ export default function App() {
       );
       setModules(updatedModules);
       saveToStorage(STORAGE_MODULES_KEY, updatedModules);
+
+      if (user?.emailVerified) {
+        const changedMod = updatedModules.find((m) => m.id === updatedForm.moduleId);
+        if (changedMod) {
+          if (pendingSharedSectionSyncRef.current) {
+            clearTimeout(pendingSharedSectionSyncRef.current);
+          }
+          pendingSharedSectionSyncRef.current = setTimeout(() => {
+            pendingSharedSectionSyncRef.current = null;
+            upsertSharedModule(
+              changedMod,
+              instructor.namaPengajar || user.displayName || ''
+            ).catch((err) => console.warn('Debounced shared module rubric sync failed:', err));
+          }, 800);
+        }
+      }
     }
   };
 

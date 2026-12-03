@@ -1,0 +1,135 @@
+{
+  "entities": {
+    "SharedModule": {
+      "title": "Shared Assessment Module",
+      "description": "Shared PKK assessment module template (Semester 1-4) synced across all authenticated instructors while keeping student records private in each instructor's Google Drive.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique module identifier matching the Firestore document ID."
+        },
+        "groupName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Optional assessment group name within the semester (empty string if ungrouped)."
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Module code such as M01 or A04-01-11."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Assessment module title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Short description of the assessment module."
+        },
+        "semester": {
+          "type": "integer",
+          "enum": [1, 2, 3, 4],
+          "description": "Semester number (1 to 4)."
+        },
+        "sections": {
+          "type": "array",
+          "description": "Ordered list of rubric criteria sections (1 to 10 sections) containing native maps and sub-module rubrics."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["shared", "private"],
+          "description": "Visibility scope of the assessment module template."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the instructor who created the module."
+        },
+        "createdByName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Non-PII display label of the instructor who created the module."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the instructor who last updated the module."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the module was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the module was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "groupName",
+        "code",
+        "name",
+        "description",
+        "semester",
+        "sections",
+        "visibility",
+        "createdByUid",
+        "createdByName",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "Admin User",
+      "description": "Trusted administrator grant document used by Firestore security rules for elevated module management.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "grantedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the admin who granted this role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "grantedByUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/shared_modules/{moduleId}": {
+      "schema": { "$ref": "#/entities/SharedModule" },
+      "description": "Shared Semester 1-4 PKK assessment module templates synced across all signed-in instructors."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted admin role records for elevated shared module administration."
+    }
+  }
+}
