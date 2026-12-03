@@ -284,9 +284,18 @@ function mergeCloudAndLocalConfig(
     };
   }
 
-  // Local device has newer offline edits -> merge non-destructively and push merged config to cloud
+  // Local device has newer offline edits -> merge non-destructively (keeping newer updatedAt per module) and push merged config to cloud
   const localModules = normalizeModulesPayload(local.modules);
-  const mergedModules = [...localModules];
+  const cloudModMap = new Map<string, AssessmentModule>(
+    cloudModules.map((cm) => [cm.id, cm])
+  );
+  const mergedModules: AssessmentModule[] = localModules.map((lm) => {
+    const cm = cloudModMap.get(lm.id);
+    if (!cm) return lm;
+    const cmTime = Date.parse(cm.updatedAt || '') || 0;
+    const lmTime = Date.parse(lm.updatedAt || '') || 0;
+    return cmTime > lmTime ? cm : lm;
+  });
   const localModIds = new Set(localModules.map((m) => m.id));
   cloudModules.forEach((cm) => {
     if (!localModIds.has(cm.id)) {
@@ -577,6 +586,7 @@ export default function App() {
   }, []);
 
   // Automatically sync Semester 1-4 modules, programs, batches & instructor settings to Google Drive
+  // IMPORTANT: Do NOT depend on accessToken here — logging in must NOT stamp localUpdatedAt before cloud config hydrates!
   useEffect(() => {
     if (isFirstConfigEffectRef.current) {
       isFirstConfigEffectRef.current = false;
@@ -594,7 +604,8 @@ export default function App() {
       // Ignore storage error
     }
 
-    if (!accessToken || !cloudConfigHydratedRef.current) {
+    const activeToken = getAccessToken();
+    if (!activeToken || !cloudConfigHydratedRef.current) {
       return;
     }
 
@@ -603,8 +614,8 @@ export default function App() {
     }
     pendingCloudSaveTimerRef.current = setTimeout(() => {
       pendingCloudSaveTimerRef.current = null;
-      flushCloudConfigSave(accessToken);
-    }, 900);
+      flushCloudConfigSave(activeToken);
+    }, 600);
 
     return () => {
       if (pendingCloudSaveTimerRef.current) {
@@ -612,7 +623,7 @@ export default function App() {
         pendingCloudSaveTimerRef.current = null;
       }
     };
-  }, [instructor, modules, activeModuleId, language, accessToken, flushCloudConfigSave]);
+  }, [instructor, modules, activeModuleId, language, flushCloudConfigSave]);
 
   useEffect(() => {
     if (!toast) return;
@@ -810,10 +821,15 @@ export default function App() {
         setSheetMeta(meta);
 
         // 1. Load all Semester 1-4 records, students, and cloud config (modules/programs/batches/instructor)
+        let cloudLoadFailed = false;
         const [initialRecords, initialStudents, loadedCloudCfg] = await Promise.all([
           listAssessments(token, meta),
           listStudents(token, meta),
-          loadCloudAppConfig(token).catch(() => null),
+          loadCloudAppConfig(token).catch((cfgErr) => {
+            cloudLoadFailed = true;
+            console.warn('Could not load cloud config from Google Drive:', cfgErr);
+            return null;
+          }),
         ]);
 
         let finalRecords = initialRecords;
@@ -972,7 +988,7 @@ export default function App() {
             ).catch(() => loadedCloudCfg.fileId);
             cloudConfigFileIdRef.current = updatedFileId;
           }
-        } else {
+        } else if (!cloudLoadFailed) {
           // First time syncing to Google Drive -> upload current Semester 1-4 modules & settings immediately
           const nowIso = new Date().toISOString();
           try {
@@ -991,7 +1007,9 @@ export default function App() {
           cloudConfigFileIdRef.current = createdFileId;
         }
 
-        cloudConfigHydratedRef.current = true;
+        if (!cloudLoadFailed) {
+          cloudConfigHydratedRef.current = true;
+        }
 
         const effectiveActiveModule =
           effectiveModules.find((m) => m.id === effectiveActiveId) || effectiveModules[0];
@@ -1721,8 +1739,34 @@ export default function App() {
       );
 
       const token = getAccessToken();
-      if (token && instructor.pdfFolderMode === 'auto') {
-        syncDriveFolderData(token, instructor, updatedModule);
+      if (token) {
+        const nowIso = new Date().toISOString();
+        try {
+          localStorage.setItem(STORAGE_CONFIG_UPDATED_AT_KEY, nowIso);
+        } catch {
+          // Ignore storage error
+        }
+        saveCloudAppConfig(
+          token,
+          {
+            version: 1,
+            updatedAt: nowIso,
+            instructor,
+            modules: updatedList,
+            activeModuleId: updatedModule.id,
+            language,
+          },
+          cloudConfigFileIdRef.current
+        )
+          .then((savedId) => {
+            cloudConfigFileIdRef.current = savedId;
+            cloudConfigHydratedRef.current = true;
+          })
+          .catch((err) => console.warn('Immediate cloud save after replace failed:', err));
+
+        if (instructor.pdfFolderMode === 'auto') {
+          syncDriveFolderData(token, instructor, updatedModule);
+        }
       }
 
       setShowAutoGenModal(false);
@@ -1731,8 +1775,8 @@ export default function App() {
       showToast(
         'success',
         language === 'en'
-          ? `Module "${updatedModule.code}" updated in Semester ${targetSemester} and digital form generated.`
-          : `Modul "${updatedModule.code}" berjaya dikemaskini dalam Semester ${targetSemester} dan borang digital dijana.`
+          ? `Module "${updatedModule.code}" updated in Semester ${targetSemester} and synced${token ? ' to Google Drive' : ''}.`
+          : `Modul "${updatedModule.code}" berjaya dikemaskini dalam Semester ${targetSemester}${token ? ' & disegerakkan ke Google Drive' : ''}.`
       );
       return;
     }
@@ -1742,6 +1786,7 @@ export default function App() {
       groupName: generated.groupName?.trim() || undefined,
       semester: targetSemester,
       sections: stripSectionScores(generated.sections),
+      updatedAt: new Date().toISOString(),
     };
     const updatedList = [...modules, cleanMod];
     setModules(updatedList);
@@ -1773,8 +1818,34 @@ export default function App() {
     );
 
     const token = getAccessToken();
-    if (token && instructor.pdfFolderMode === 'auto') {
-      syncDriveFolderData(token, instructor, cleanMod);
+    if (token) {
+      const nowIso = new Date().toISOString();
+      try {
+        localStorage.setItem(STORAGE_CONFIG_UPDATED_AT_KEY, nowIso);
+      } catch {
+        // Ignore storage error
+      }
+      saveCloudAppConfig(
+        token,
+        {
+          version: 1,
+          updatedAt: nowIso,
+          instructor,
+          modules: updatedList,
+          activeModuleId: cleanMod.id,
+          language,
+        },
+        cloudConfigFileIdRef.current
+      )
+        .then((savedId) => {
+          cloudConfigFileIdRef.current = savedId;
+          cloudConfigHydratedRef.current = true;
+        })
+        .catch((err) => console.warn('Immediate cloud save after auto-generate failed:', err));
+
+      if (instructor.pdfFolderMode === 'auto') {
+        syncDriveFolderData(token, instructor, cleanMod);
+      }
     }
 
     setShowAutoGenModal(false);
