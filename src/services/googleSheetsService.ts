@@ -563,6 +563,38 @@ export async function deleteStudentRow(
   );
 }
 
+export async function deleteStudentRows(
+  accessToken: string,
+  meta: SpreadsheetMetadata,
+  rowNumbers: number[]
+): Promise<void> {
+  if (meta.studentsSheetGid === null) return;
+  const uniqueDescending = Array.from(
+    new Set(rowNumbers.filter((n) => Number.isInteger(n) && n >= 2))
+  ).sort((a, b) => b - a);
+  if (uniqueDescending.length === 0) return;
+
+  const requests = uniqueDescending.map((rowNumber) => ({
+    deleteDimension: {
+      range: {
+        sheetId: meta.studentsSheetGid,
+        dimension: 'ROWS',
+        startIndex: rowNumber - 1,
+        endIndex: rowNumber,
+      },
+    },
+  }));
+
+  await apiFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${meta.spreadsheetId}:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ requests }),
+    }
+  );
+}
+
 /* ---------------- Google Drive PDF Upload & Browse Operations ---------------- */
 
 function sanitizeDriveFolderName(raw: string, fallback: string): string {
@@ -1577,4 +1609,23 @@ export async function saveCloudAppConfig(
 
   return created.id as string;
 }
+
+export interface DriveUserProfile {
+  displayName: string;
+  emailAddress: string;
+}
+
+export async function getDriveUserProfile(
+  accessToken: string
+): Promise<DriveUserProfile | null> {
+  const data = await apiFetch(
+    'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)',
+    accessToken
+  );
+  const displayName = String(data?.user?.displayName || '').trim();
+  const emailAddress = String(data?.user?.emailAddress || '').trim();
+  if (!displayName && !emailAddress) return null;
+  return { displayName, emailAddress };
+}
+
 

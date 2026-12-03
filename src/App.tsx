@@ -56,9 +56,11 @@ import {
   deleteAssessmentRow,
   deleteDriveFile,
   deleteStudentRow,
+  deleteStudentRows,
   DriveFolderInfo,
   exportSummaryToGoogleSheet,
   findExistingDatabaseSheet,
+  getDriveUserProfile,
   getSpreadsheetMetadata,
   listAssessments,
   listDriveFolders,
@@ -641,6 +643,38 @@ export default function App() {
       (maybeUser) => {
         setUser(maybeUser);
         setAccessToken(null);
+        const profileName = (maybeUser?.displayName || '').trim().toUpperCase();
+        if (profileName) {
+          setInstructor((prev) => {
+            const currentName = (prev.namaPengajar || '').trim().toUpperCase();
+            if (
+              !currentName ||
+              currentName === DEFAULT_INSTRUCTOR_SETTINGS.namaPengajar.toUpperCase()
+            ) {
+              const next = { ...prev, namaPengajar: profileName };
+              saveToStorage(STORAGE_INSTRUCTOR_KEY, next);
+              return next;
+            }
+            return prev;
+          });
+          setForm((prevForm) => {
+            if (prevForm.sheetRowNumber) return prevForm;
+            const currentEval = (prevForm.evaluator.namaPegawai || '').trim().toUpperCase();
+            if (
+              !currentEval ||
+              currentEval === DEFAULT_INSTRUCTOR_SETTINGS.namaPengajar.toUpperCase()
+            ) {
+              return {
+                ...prevForm,
+                evaluator: {
+                  ...prevForm.evaluator,
+                  namaPegawai: profileName,
+                },
+              };
+            }
+            return prevForm;
+          });
+        }
       }
     );
     return () => unsubscribe();
@@ -780,7 +814,7 @@ export default function App() {
   );
 
   const syncSpreadsheetData = useCallback(
-    async (token: string, explicitId?: string) => {
+    async (token: string, explicitId?: string, fallbackDisplayName?: string | null) => {
       setIsSyncing(true);
       setSyncError(null);
       try {
@@ -820,9 +854,9 @@ export default function App() {
         localStorage.setItem(STORAGE_SHEET_ID_KEY, meta.spreadsheetId);
         setSheetMeta(meta);
 
-        // 1. Load all Semester 1-4 records, students, and cloud config (modules/programs/batches/instructor)
+        // 1. Load all Semester 1-4 records, students, cloud config, and Google Drive user profile
         let cloudLoadFailed = false;
-        const [initialRecords, initialStudents, loadedCloudCfg] = await Promise.all([
+        const [initialRecords, initialStudents, loadedCloudCfg, driveProfile] = await Promise.all([
           listAssessments(token, meta),
           listStudents(token, meta),
           loadCloudAppConfig(token).catch((cfgErr) => {
@@ -830,7 +864,15 @@ export default function App() {
             console.warn('Could not load cloud config from Google Drive:', cfgErr);
             return null;
           }),
+          getDriveUserProfile(token).catch(() => null),
         ]);
+        const googleProfileName = (
+          driveProfile?.displayName ||
+          fallbackDisplayName ||
+          ''
+        )
+          .trim()
+          .toUpperCase();
 
         let finalRecords = initialRecords;
         let finalStudents = initialStudents;
@@ -913,7 +955,9 @@ export default function App() {
             localUpdatedAt,
           });
 
-          effectiveInstructor = merged.instructor;
+          effectiveInstructor = googleProfileName
+            ? { ...merged.instructor, namaPengajar: googleProfileName }
+            : merged.instructor;
           effectiveModules = merged.modules;
           effectiveActiveId = merged.activeModuleId;
           effectiveLang = merged.language;
@@ -938,7 +982,9 @@ export default function App() {
                 passingThreshold: effectiveInstructor.passingThreshold,
                 evaluator: {
                   ...prevForm.evaluator,
-                  namaPegawai: effectiveInstructor.namaPengajar || prevForm.evaluator.namaPegawai,
+                  namaPegawai: prevForm.sheetRowNumber
+                    ? prevForm.evaluator.namaPegawai
+                    : effectiveInstructor.namaPengajar || prevForm.evaluator.namaPegawai,
                   tandatangan: effectiveInstructor.tandatangan || prevForm.evaluator.tandatangan,
                 },
               };
@@ -973,12 +1019,16 @@ export default function App() {
             // Ignore storage error
           }
 
-          if (merged.needsPushBack) {
+          const profileChangedName =
+            Boolean(googleProfileName) &&
+            googleProfileName !== (merged.instructor.namaPengajar || '').trim().toUpperCase();
+
+          if (merged.needsPushBack || profileChangedName) {
             const updatedFileId = await saveCloudAppConfig(
               token,
               {
                 version: 1,
-                updatedAt: merged.updatedAt,
+                updatedAt: profileChangedName ? new Date().toISOString() : merged.updatedAt,
                 instructor: effectiveInstructor,
                 modules: effectiveModules,
                 activeModuleId: effectiveActiveId,
@@ -989,7 +1039,27 @@ export default function App() {
             cloudConfigFileIdRef.current = updatedFileId;
           }
         } else if (!cloudLoadFailed) {
-          // First time syncing to Google Drive -> upload current Semester 1-4 modules & settings immediately
+          // First time syncing to Google Drive -> apply Google Drive profile name & upload current Semester 1-4 modules & settings
+          if (googleProfileName) {
+            effectiveInstructor = {
+              ...effectiveInstructor,
+              namaPengajar: googleProfileName,
+            };
+            suppressNextCloudPushRef.current = true;
+            setInstructor(effectiveInstructor);
+            saveToStorage(STORAGE_INSTRUCTOR_KEY, effectiveInstructor);
+            setForm((prevForm) =>
+              prevForm.sheetRowNumber
+                ? prevForm
+                : {
+                    ...prevForm,
+                    evaluator: {
+                      ...prevForm.evaluator,
+                      namaPegawai: googleProfileName,
+                    },
+                  }
+            );
+          }
           const nowIso = new Date().toISOString();
           try {
             localStorage.setItem(STORAGE_CONFIG_UPDATED_AT_KEY, nowIso);
@@ -1005,6 +1075,25 @@ export default function App() {
             language: effectiveLang,
           }).catch(() => null);
           cloudConfigFileIdRef.current = createdFileId;
+        } else if (googleProfileName) {
+          // Even if cloud config failed to load, still reflect Google Drive profile name locally
+          effectiveInstructor = {
+            ...effectiveInstructor,
+            namaPengajar: googleProfileName,
+          };
+          setInstructor(effectiveInstructor);
+          saveToStorage(STORAGE_INSTRUCTOR_KEY, effectiveInstructor);
+          setForm((prevForm) =>
+            prevForm.sheetRowNumber
+              ? prevForm
+              : {
+                  ...prevForm,
+                  evaluator: {
+                    ...prevForm.evaluator,
+                    namaPegawai: googleProfileName,
+                  },
+                }
+          );
         }
 
         if (!cloudLoadFailed) {
@@ -1036,7 +1125,7 @@ export default function App() {
   const handleLogin = async () => {
     setIsLoggingIn(true);
     try {
-      const { user: authedUser, accessToken: token } = await googleSignIn();
+      const { user: authedUser, accessToken: token } = await googleSignIn(user?.email);
       setUser(authedUser);
       setAccessToken(token);
       setForm((prev) => ({
@@ -1044,7 +1133,7 @@ export default function App() {
         createdByEmail: authedUser.email || prev.createdByEmail,
         createdByName: authedUser.displayName || prev.createdByName,
       }));
-      await syncSpreadsheetData(token);
+      await syncSpreadsheetData(token, undefined, authedUser.displayName);
       showToast(
         'success',
         language === 'en'
@@ -2202,6 +2291,87 @@ export default function App() {
     });
   };
 
+  const handleDeleteStudentsBulk = (
+    targetStudents: StudentRosterItem[],
+    scopeLabel: string,
+    onCleared?: () => void
+  ) => {
+    if (targetStudents.length === 0) return;
+    const count = targetStudents.length;
+    const previewNames = targetStudents
+      .slice(0, 4)
+      .map((s) => s.nama)
+      .join(', ');
+    const moreText =
+      count > 4
+        ? language === 'en'
+          ? ` and ${count - 4} more`
+          : ` dan ${count - 4} lagi`
+        : '';
+
+    const token = getAccessToken();
+    const sheetRows = targetStudents
+      .map((s) => s.sheetRowNumber)
+      .filter((n): n is number => typeof n === 'number' && n >= 2);
+
+    if (token && sheetMeta && sheetRows.length > 0) {
+      setPendingConfirm({
+        title:
+          language === 'en'
+            ? `Delete ${count} Student(s) (${scopeLabel})?`
+            : `Padam ${count} Pelajar (${scopeLabel})?`,
+        description:
+          language === 'en'
+            ? `Permanently delete ${count} student(s) (${previewNames}${moreText}) from Senarai_Pelajar in Google Sheets? This action cannot be undone.`
+            : `Adakah anda pasti mahu memadam ${count} pelajar (${previewNames}${moreText}) daripada tab Senarai_Pelajar dalam Google Sheets? Tindakan ini tidak boleh dibatalkan.`,
+        confirmLabel:
+          language === 'en' ? `Delete ${count} Student(s)` : `Padam ${count} Pelajar`,
+        variant: 'danger',
+        action: async () => {
+          await deleteStudentRows(token, sheetMeta, sheetRows);
+          const refreshed = await listStudents(token, sheetMeta);
+          setStudents(refreshed);
+          saveToStorage(STORAGE_LOCAL_STUDENTS_KEY, refreshed);
+          onCleared?.();
+          showToast(
+            'success',
+            language === 'en'
+              ? `${count} student(s) removed from "${scopeLabel}".`
+              : `${count} pelajar berjaya dipadam (${scopeLabel}).`
+          );
+        },
+      });
+      return;
+    }
+
+    setPendingConfirm({
+      title:
+        language === 'en'
+          ? `Delete ${count} Student(s) (${scopeLabel})?`
+          : `Padam ${count} Pelajar (${scopeLabel})?`,
+      description:
+        language === 'en'
+          ? `Permanently delete ${count} student(s) (${previewNames}${moreText}) from the local droplist?`
+          : `Adakah anda pasti mahu memadam ${count} pelajar (${previewNames}${moreText}) daripada senarai droplist tempatan?`,
+      confirmLabel:
+        language === 'en' ? `Delete ${count} Student(s)` : `Padam ${count} Pelajar`,
+      variant: 'danger',
+      action: () => {
+        const removeIds = new Set(targetStudents.map((s) => s.id));
+        const nextStudents = students.filter((s) => !removeIds.has(s.id));
+        setStudents(nextStudents);
+        saveToStorage(STORAGE_LOCAL_STUDENTS_KEY, nextStudents);
+        onCleared?.();
+        showToast(
+          'success',
+          language === 'en'
+            ? `${count} student(s) removed from "${scopeLabel}".`
+            : `${count} pelajar berjaya dipadam (${scopeLabel}).`
+        );
+      },
+    });
+  };
+
   const openPostSavePopup = (
     savedPayload: AssessmentFormState,
     updatedRecords: SavedAssessmentSummary[],
@@ -2923,6 +3093,33 @@ export default function App() {
                     <span>{t.auth.logout}</span>
                   </button>
                 </div>
+              ) : user ? (
+                <div className="flex items-center gap-2">
+                  <span className="hidden lg:inline max-w-[120px] truncate text-xs font-medium text-slate-600">
+                    {user.displayName || user.email}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleLogin}
+                    disabled={isLoggingIn}
+                    className="rounded-md border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    {isLoggingIn
+                      ? t.auth.connecting
+                      : language === 'en'
+                        ? 'Reconnect Drive'
+                        : 'Sambung Drive'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    title={t.auth.logout}
+                    aria-label={t.auth.logout}
+                    className="inline-flex items-center justify-center rounded-md border border-slate-300 bg-white p-1.5 text-slate-600 hover:bg-slate-50 shrink-0"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
@@ -3260,6 +3457,7 @@ export default function App() {
               onDeleteDriveFile={handleDeleteDriveFile}
               onOpenImportStudents={() => setShowImportModal(true)}
               onDeleteStudent={handleDeleteStudent}
+              onDeleteStudentsBulk={handleDeleteStudentsBulk}
               onRefreshAll={() =>
                 accessToken &&
                 syncSpreadsheetData(accessToken, sheetMeta?.spreadsheetId)

@@ -17,11 +17,16 @@ export const SCOPES = [
   'https://www.googleapis.com/auth/drive.readonly',
 ];
 
-const provider = new GoogleAuthProvider();
-SCOPES.forEach((scope) => provider.addScope(scope));
-provider.setCustomParameters({
-  prompt: 'select_account',
-});
+function buildGoogleProvider(loginHint?: string | null): GoogleAuthProvider {
+  const p = new GoogleAuthProvider();
+  SCOPES.forEach((scope) => p.addScope(scope));
+  if (loginHint) {
+    p.setCustomParameters({ login_hint: loginHint });
+  } else {
+    p.setCustomParameters({ prompt: 'select_account' });
+  }
+  return p;
+}
 
 let isSigningIn = false;
 // Strictly in-memory token cache (never persisted to localStorage or sessionStorage)
@@ -46,10 +51,13 @@ export const initAuth = (
   });
 };
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string }> => {
+export const googleSignIn = async (
+  loginHint?: string | null
+): Promise<{ user: User; accessToken: string }> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const activeProvider = buildGoogleProvider(loginHint);
+    const result = await signInWithPopup(auth, activeProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Gagal mendapatkan token akses daripada Google Sign-In.');
